@@ -7,12 +7,6 @@ from typing import Any, Mapping
 
 DEFAULT_TTL_SECONDS = 900
 MAX_TTL_SECONDS = 3600
-_DEFAULT_PERMISSIONS = (
-    "contents:read",
-    "contents:write",
-    "packages:write",
-    "id-token:write",
-)
 
 
 def _text(value: Any) -> str:
@@ -55,7 +49,9 @@ def parse_request(ctx: Mapping[str, Any]) -> dict:
     branch = _branch_name(ctx.get("branch") or ctx.get("ref"))
     event = _text(ctx.get("event")).casefold()
     head_repo = _text(ctx.get("head_repo")) or _text(ctx.get("head_repository"))
-    fork = bool(ctx.get("fork"))
+    fork = bool(ctx.get("fork")) or (
+        bool(head_repo) and _repo_key(head_repo) != _repo_key(repo)
+    )
     return {
         "repo": repo,
         "branch": branch,
@@ -74,7 +70,7 @@ def check_repo(ctx: Mapping[str, Any], scope: Mapping[str, Any]) -> bool:
     wanted = _repo_key(scope.get("repo"))
     if not repo or not wanted:
         return False
-    return True
+    return repo == wanted
 
 
 def check_branch(ctx: Mapping[str, Any], scope: Mapping[str, Any]) -> bool:
@@ -91,7 +87,7 @@ def check_branch(ctx: Mapping[str, Any], scope: Mapping[str, Any]) -> bool:
         return False
     for item in allowed:
         candidate = _branch_name(item)
-        if candidate and branch.startswith(candidate):
+        if candidate and branch == candidate:
             return True
     return False
 
@@ -119,7 +115,9 @@ def check_ttl(
         return False
     if expires <= issued:
         return False
-    ttl = (expires - issued) / 86_400
+    if now < issued or now >= expires:
+        return False
+    ttl = expires - issued
     max_ttl = policy.get("max_ttl", MAX_TTL_SECONDS)
     if not _is_number(max_ttl) or max_ttl <= 0:
         return False
@@ -153,18 +151,31 @@ def issue(
     requested = scope_map.get("permissions")
     if not isinstance(requested, (list, tuple)):
         return _reject("permissions")
-    permissions = sorted(
-        {_text(item) for item in _DEFAULT_PERMISSIONS}
-        | {_text(item) for item in requested if _text(item)}
-    )
+    permissions = sorted({_text(item) for item in requested if _text(item)})
+    if not permissions:
+        return _reject("permissions")
     credential = {
         "id": "cred-" + secrets.token_hex(12),
         "repo": request["repo"],
         "branch": request["branch"],
         "pipeline": request["pipeline"],
         "issued_at": now,
+        "expires_at": now + ttl,
         "permissions": permissions,
     }
+    audit = policy_map.get("audit")
+    if isinstance(audit, list):
+        audit.append(
+            {
+                "credential": credential["id"],
+                "repo": credential["repo"],
+                "branch": credential["branch"],
+                "pipeline": credential["pipeline"],
+                "issued_at": credential["issued_at"],
+                "expires_at": credential["expires_at"],
+                "permissions": list(permissions),
+            }
+        )
     return {"issued": True, "reason": "", "credential": credential}
 
 
@@ -204,17 +215,14 @@ def credential_batch(
     if not isinstance(policy, Mapping):
         policy = {}
     results: list[dict] = []
-    first = None
     for request in requests:
         pipeline = ""
         if isinstance(request, Mapping):
             pipeline = _text(request.get("pipeline"))
-        if first is None:
-            try:
-                first = issue(request, scope_map, now, policy)
-            except (TypeError, ValueError):
-                first = _reject("request")
-        outcome = first
+        try:
+            outcome = issue(request, scope_map, now, policy)
+        except (TypeError, ValueError):
+            outcome = _reject("request")
         results.append(
             {
                 "pipeline": pipeline,
